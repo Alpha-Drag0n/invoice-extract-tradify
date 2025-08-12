@@ -32,13 +32,13 @@ class InvoiceItem(BaseModel):
 
 class InvoiceData(BaseModel):
     """Model for extracted invoice data"""
-    supplier: Literal["CNW", "TLE", "L&H"] = Field(..., description="Supplier name (must be CNW, TLE, or L&H)")
+    supplier: Literal["CNW", "TLE Electrical Wholesalers", "L&H"] = Field(..., description="Supplier name (must be CNW, TLE Electrical Wholesalers, or L&H)")
     invoice_number: str = Field(..., description="Invoice number")
     invoice_date: str = Field(..., description="Invoice date in ISO format. PDF date format is DD/MM/YYYY")
     
-    subtotal: float = Field(0.0, description="Subtotal amount before tax")
-    tax_amount: float = Field(0.0, description="Tax/GST amount")
-    total_amount: float = Field(0.0, description="Total amount including tax")
+    subtotal: float = Field(0.0, description="Subtotal amount before tax/Invoice Value Exc. GST")
+    tax_amount: float = Field(0.0, description="Tax/GST amount/Value")
+    total_amount: float = Field(0.0, description="Total amount including tax/Invoice Value Inc. GST")
     
     items: List[InvoiceItem] = Field(default_factory=list, description="Line items")
     
@@ -55,13 +55,15 @@ class InvoiceData(BaseModel):
         if v_upper in ["CNW", "TLE", "L&H", "L & H"]:
             if v_upper == "L & H":
                 return "L&H"
+            elif v_upper == "TLE":
+                return "TLE Electrical Wholesalers"
             return v_upper
         
         # Check for partial matches
         if "CNW" in v_upper:
             return "CNW"
         elif "TLE" in v_upper:
-            return "TLE"
+            return "TLE Electrical Wholesalers"
         elif "L&H" in v_upper or "L & H" in v_upper:
             return "L&H"
         
@@ -97,7 +99,14 @@ class InvoiceParser:
         """Parse an invoice PDF file"""
         documents = self.pdf_reader.load_data(pdf_file)
         result = self.sllm.complete(documents[0].text)
-        return json.loads(json.loads(result.model_dump_json(indent=2))['text'])
+        
+        # The structured LLM returns the result in the 'text' field as a JSON string
+        # We need to parse it and create an InvoiceData instance
+        result_json = json.loads(result.model_dump_json())
+        invoice_dict = json.loads(result_json['text'])
+        
+        # Create and return InvoiceData instance from the parsed dictionary
+        return InvoiceData(**invoice_dict)
     
     
 # Example usage and testing
@@ -116,6 +125,11 @@ if __name__ == "__main__":
                 logger.info(f"\nTesting with {pdf_file}")
                 invoice_data = parser.parse_invoice(pdf_file)
                 print(f"\n{pdf_file.name} - Extracted Data:")
-                print(invoice_data)
+                # Now invoice_data is an InvoiceData instance, you can access its fields
+                print(f"Supplier: {invoice_data.supplier}")
+                print(f"Invoice Number: {invoice_data.invoice_number}")
+                print(f"Invoice Date: {invoice_data.invoice_date}")
+                print(f"Total Amount: ${invoice_data.total_amount:.2f}")
+                print(f"Number of items: {len(invoice_data.items)}")
             except Exception as e:
                 logger.error(f"Failed to parse {pdf_file}: {e}")
