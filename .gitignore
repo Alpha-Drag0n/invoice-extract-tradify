@@ -203,3 +203,7 @@ __marimo__/
 .streamlit/secrets.toml
 
 chrome_profiles/
+temp/
+credentials.json
+token.pickle
+processed_gmail_emails.txt
