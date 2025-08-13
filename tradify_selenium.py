@@ -621,7 +621,37 @@ class TradifyAutomation:
         try:
             # If we have specific line items, add them
             if invoice_data.items:
-                for item in invoice_data.items:
+                for index, item in enumerate(invoice_data.items, start=1):
+                    # Before adding each item after the 5th, ensure the button is visible
+                    if index > 5:
+                        try:
+                            # Try to scroll the "Add line item" button into view
+                            add_button = self.driver.find_element(By.ID, "add-new-supplierInvoice-line")
+                            
+                            # Method 1: Scroll element into view using scrollIntoView
+                            self.driver.execute_script(
+                                "arguments[0].scrollIntoView({behavior: 'smooth', block: 'center'});", 
+                                add_button
+                            )
+                            time.sleep(0.5)
+                            
+                            # Method 2: If still not clickable, try ActionChains
+                            if not self._is_element_clickable(add_button):
+                                from selenium.webdriver.common.action_chains import ActionChains
+                                actions = ActionChains(self.driver)
+                                actions.move_to_element(add_button).perform()
+                                time.sleep(0.5)
+                            
+                            # Method 3: If still having issues, scroll up a bit to account for fixed headers
+                            if not self._is_element_clickable(add_button):
+                                self.driver.execute_script("window.scrollBy(0, -100);")
+                                time.sleep(0.3)
+                                
+                            logger.info(f"Scrolled to keep 'Add line item' button visible for item {index}")
+                            
+                        except Exception as scroll_error:
+                            logger.warning(f"Scrolling attempt failed: {scroll_error}, continuing anyway...")
+                    
                     self._add_single_line_item(
                         description=item.description,
                         quantity=item.quantity or 1,
@@ -643,6 +673,36 @@ class TradifyAutomation:
             logger.error(f"Error adding line items: {e}")
             return False
     
+    def _is_element_clickable(self, element) -> bool:
+        """
+        Check if an element is clickable (not obscured by other elements)
+        
+        Args:
+            element: WebElement to check
+            
+        Returns:
+            bool: True if clickable, False otherwise
+        """
+        try:
+            # Check if element is displayed and enabled
+            if not element.is_displayed() or not element.is_enabled():
+                return False
+            
+            # Get element's location and size
+            location = element.location_once_scrolled_into_view
+            size = element.size
+            
+            # Check if element is in viewport
+            viewport_height = self.driver.execute_script("return window.innerHeight")
+            
+            # If element's top is near the bottom of viewport, it might be obscured
+            if location['y'] + size['height'] > viewport_height - 100:  # 100px buffer for fixed footer
+                return False
+                
+            return True
+        except:
+            return False
+    
     def _add_single_line_item(self, description: str, quantity: float, 
                              unit_price: float, total: Optional[float] = None) -> bool:
         """
@@ -660,7 +720,15 @@ class TradifyAutomation:
         try:
             # Click New Line Item button
             new_line_button = self.driver.find_element(By.ID, "add-new-supplierInvoice-line")
-            new_line_button.click()
+            
+            # Try regular click first
+            try:
+                new_line_button.click()
+            except Exception as click_error:
+                # If regular click fails, try JavaScript click
+                logger.warning(f"Regular click failed: {click_error}, trying JavaScript click")
+                self.driver.execute_script("arguments[0].click();", new_line_button)
+            
             time.sleep(1)
             
             # Select Miscellaneous
@@ -837,7 +905,7 @@ class TradifyAutomation:
                     self.wait.until(EC.invisibility_of_element_located(
                         (By.CSS_SELECTOR, "div.modal.fade.in, div[role='dialog']")))
                     logger.debug("Modal closed successfully")
-                except:
+                finally:
                     time.sleep(2)  # Fallback wait
                     
             except NoSuchElementException:
