@@ -12,6 +12,8 @@ class Settings(BaseSettings):
     """Application settings loaded from environment variables"""
     
     # Email Configuration
+    gmail_address: str = os.getenv("GMAIL_ADDRESS", "")
+    gmail_app_password: str = os.getenv("GMAIL_APP_PASSWORD", "")
     
     # OpenAI Configuration for LlamaIndex
     openai_api_key: str = os.getenv("OPENAI_API_KEY", "")

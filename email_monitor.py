@@ -1,46 +1,44 @@
 """
 Email Monitor Module
 Monitors email inbox for messages with job numbers and PDF attachments
-Supports Gmail OAuth2 authentication
+Supports Gmail with App Password authentication via IMAP
 """
 import re
 import time
 import os
-import pickle
-import base64
+import imaplib
+import email
+from email.header import decode_header
 from pathlib import Path
 from typing import List, Dict, Optional
 from datetime import datetime, timedelta
 from loguru import logger
 import hashlib
 
-# Gmail OAuth2 imports
-from google.auth.transport.requests import Request
-from google.oauth2.credentials import Credentials
-from google_auth_oauthlib.flow import InstalledAppFlow
-from googleapiclient.discovery import build
-from googleapiclient.errors import HttpError
-
 from config import settings
 
 
-# Gmail OAuth2 scopes
-GMAIL_SCOPES = ['https://www.googleapis.com/auth/gmail.modify']
-
-
 class GmailMonitor:
-    """Monitor Gmail inbox for job-related emails with PDF attachments using OAuth2"""
+    """Monitor Gmail inbox for job-related emails with PDF attachments using IMAP and App Password"""
     
-    def __init__(self, credentials_file: str = 'credentials.json', token_file: str = 'token.pickle'):
+    def __init__(self, email_address: str = None, app_password: str = None):
         """
-        Initialize Gmail monitor with OAuth2 authentication
+        Initialize Gmail monitor with App Password authentication
         
         Args:
-            credentials_file: Path to the OAuth2 credentials JSON file from Google Cloud Console
-            token_file: Path to store the authentication token
+            email_address: Gmail email address
+            app_password: Gmail App Password (16-character password from Google Account settings)
         """
-        self.credentials_file = credentials_file
-        self.token_file = token_file
+        # Get credentials from environment or parameters
+        self.email_address = email_address or settings.gmail_address
+        self.app_password = app_password or settings.gmail_app_password
+        
+        if not self.email_address or not self.app_password:
+            raise ValueError(
+                "Gmail credentials required. Provide email_address and app_password or "
+                "set GMAIL_ADDRESS and GMAIL_APP_PASSWORD environment variables."
+            )
+        
         self.processed_emails_file = Path('processed_gmail_emails.txt')
         self.processed_emails = self._load_processed_emails()
         self.temp_dir = Path('temp')
@@ -49,51 +47,42 @@ class GmailMonitor:
         # Compile job number pattern (JB followed by numbers)
         self.job_pattern = re.compile(r'JB\d+')
         
-        # Authenticate and build Gmail service
-        self.service = self._authenticate_gmail()
+        # IMAP connection
+        self.imap = None
+        self._connect_imap()
         
-        logger.info("Gmail monitor initialized with OAuth2")
+        logger.info(f"Gmail monitor initialized for {self.email_address}")
     
-    def _authenticate_gmail(self):
-        """Authenticate with Gmail using OAuth2"""
-        creds = None
-        
-        # Load existing token
-        if os.path.exists(self.token_file):
-            with open(self.token_file, 'rb') as token:
-                creds = pickle.load(token)
-        
-        # If there are no (valid) credentials available, let the user log in
-        if not creds or not creds.valid:
-            if creds and creds.expired and creds.refresh_token:
-                logger.info("Refreshing expired token...")
-                creds.refresh(Request())
-            else:
-                if not os.path.exists(self.credentials_file):
-                    raise FileNotFoundError(
-                        f"Credentials file '{self.credentials_file}' not found. "
-                        "Please download it from Google Cloud Console."
-                    )
-                
-                logger.info("Starting OAuth2 authentication flow...")
-                flow = InstalledAppFlow.from_client_secrets_file(
-                    self.credentials_file, GMAIL_SCOPES
-                )
-                creds = flow.run_local_server(port=0)
-            
-            # Save the credentials for the next run
-            with open(self.token_file, 'wb') as token:
-                pickle.dump(creds, token)
-            logger.success("Authentication successful, token saved")
-        
-        # Build the Gmail service
+    def _connect_imap(self):
+        """Connect to Gmail via IMAP"""
         try:
-            service = build('gmail', 'v1', credentials=creds)
-            logger.success("Gmail service built successfully")
-            return service
-        except Exception as e:
-            logger.error(f"Failed to build Gmail service: {e}")
+            # Connect to Gmail IMAP server
+            logger.info("Connecting to Gmail IMAP server...")
+            self.imap = imaplib.IMAP4_SSL('imap.gmail.com', 993)
+            
+            # Login with app password
+            self.imap.login(self.email_address, self.app_password)
+            logger.success("Successfully connected to Gmail via IMAP")
+            
+            # Select inbox
+            self.imap.select('INBOX')
+            
+        except imaplib.IMAP4.error as e:
+            logger.error(f"IMAP authentication failed: {e}")
+            logger.error("Make sure you're using an App Password, not your regular Gmail password")
             raise
+        except Exception as e:
+            logger.error(f"Failed to connect to Gmail: {e}")
+            raise
+    
+    def _reconnect_if_needed(self):
+        """Reconnect to IMAP if connection is lost"""
+        try:
+            # Try a simple NOOP command to check connection
+            self.imap.noop()
+        except:
+            logger.warning("IMAP connection lost, reconnecting...")
+            self._connect_imap()
     
     def _load_processed_emails(self) -> set:
         """Load set of already processed email IDs"""
@@ -136,72 +125,78 @@ class GmailMonitor:
         unique_string = f"{msg_id}_{subject}"
         return hashlib.md5(unique_string.encode()).hexdigest()
     
-    def _get_message_details(self, msg_id: str) -> Optional[Dict]:
-        """
-        Get full message details from Gmail API
+    def _decode_mime_header(self, header_value: str) -> str:
+        """Decode MIME encoded header values"""
+        if not header_value:
+            return ""
         
-        Args:
-            msg_id: Gmail message ID
-            
-        Returns:
-            Message details dictionary or None if error
-        """
-        try:
-            message = self.service.users().messages().get(
-                userId='me',
-                id=msg_id
-            ).execute()
-            return message
-        except HttpError as error:
-            logger.error(f"An error occurred fetching message {msg_id}: {error}")
-            return None
+        decoded_parts = []
+        for part, encoding in decode_header(header_value):
+            if isinstance(part, bytes):
+                if encoding:
+                    decoded_parts.append(part.decode(encoding, errors='ignore'))
+                else:
+                    decoded_parts.append(part.decode('utf-8', errors='ignore'))
+            else:
+                decoded_parts.append(str(part))
+        
+        return ' '.join(decoded_parts)
     
-    def _extract_message_parts(self, payload: Dict, parts_list: List = None) -> List:
-        """
-        Recursively extract all parts from a message payload
+    def _extract_attachments(self, msg: email.message.Message) -> List[Dict]:
+        """Extract PDF attachments from email message"""
+        attachments = []
         
-        Args:
-            payload: Message payload dictionary
-            parts_list: List to accumulate parts
+        for part in msg.walk():
+            # Skip non-attachment parts
+            if part.get_content_disposition() != 'attachment':
+                continue
             
-        Returns:
-            List of message parts
-        """
-        if parts_list is None:
-            parts_list = []
+            filename = part.get_filename()
+            if not filename:
+                continue
+            
+            # Decode filename if needed
+            filename = self._decode_mime_header(filename)
+            
+            # Check if it's a PDF
+            if filename.lower().endswith('.pdf'):
+                try:
+                    # Get attachment content
+                    content = part.get_payload(decode=True)
+                    if content:
+                        attachments.append({
+                            'filename': filename,
+                            'content': content
+                        })
+                        logger.info(f"Found PDF attachment: {filename}")
+                except Exception as e:
+                    logger.error(f"Error extracting attachment {filename}: {e}")
         
-        if 'parts' in payload:
-            for part in payload['parts']:
-                self._extract_message_parts(part, parts_list)
-        else:
-            parts_list.append(payload)
-        
-        return parts_list
+        return attachments
     
-    def _download_attachment(self, msg_id: str, att_id: str) -> bytes:
-        """
-        Download an attachment from Gmail
+    def _extract_body_text(self, msg: email.message.Message) -> str:
+        """Extract plain text body from email message"""
+        body_text = ""
         
-        Args:
-            msg_id: Message ID
-            att_id: Attachment ID
+        for part in msg.walk():
+            content_type = part.get_content_type()
+            content_disposition = str(part.get("Content-Disposition", ""))
             
-        Returns:
-            Attachment data as bytes
-        """
-        try:
-            attachment = self.service.users().messages().attachments().get(
-                userId='me',
-                messageId=msg_id,
-                id=att_id
-            ).execute()
+            # Skip attachments
+            if "attachment" in content_disposition:
+                continue
             
-            data = attachment['data']
-            file_data = base64.urlsafe_b64decode(data.encode('UTF-8'))
-            return file_data
-        except HttpError as error:
-            logger.error(f"An error occurred downloading attachment: {error}")
-            return b''
+            # Get plain text parts
+            if content_type == "text/plain":
+                try:
+                    charset = part.get_content_charset() or 'utf-8'
+                    body = part.get_payload(decode=True)
+                    if body:
+                        body_text += body.decode(charset, errors='ignore')
+                except Exception as e:
+                    logger.warning(f"Error decoding email body: {e}")
+        
+        return body_text
     
     def fetch_unprocessed_emails(self, days_back: int = 7, max_results: int = 100) -> List[Dict]:
         """
@@ -216,54 +211,59 @@ class GmailMonitor:
         """
         logger.info(f"Fetching Gmail emails from the last {days_back} days...")
         
+        # Reconnect if needed
+        self._reconnect_if_needed()
+        
         emails = []
         
         try:
-            # Build query for Gmail API
-            # Search for emails with subject containing JB pattern
-            query_parts = [
-                'is:unread',  # Only unread emails
-                'has:attachment',  # Has attachments
-                # 'subject:JB'  # Subject contains JB
-            ]
+            # Build search criteria
+            since_date = (datetime.now() - timedelta(days=days_back)).strftime("%d-%b-%Y")
             
-            # Add date filter
-            date_filter = (datetime.now() - timedelta(days=days_back)).strftime('%Y/%m/%d')
-            query_parts.append(f'after:{date_filter}')
+            # Search for unread emails with attachments
+            # Note: IMAP doesn't support direct subject pattern search like "JB*"
+            # We'll filter by subject after fetching
+            search_criteria = f'(UNSEEN SINCE {since_date})'
             
-            query = ' '.join(query_parts)
-            logger.debug(f"Gmail search query: {query}")
+            logger.debug(f"IMAP search criteria: {search_criteria}")
             
-            # Search for messages
-            results = self.service.users().messages().list(
-                userId='me',
-                q=query,
-                maxResults=max_results
-            ).execute()
+            # Search for emails
+            result, data = self.imap.search(None, search_criteria)
             
-            messages = results.get('messages', [])
-            logger.info(f"Found {len(messages)} potential emails")
+            if result != 'OK':
+                logger.error(f"Email search failed: {result}")
+                return []
             
-            for msg_ref in messages:
+            email_ids = data[0].split()
+            logger.info(f"Found {len(email_ids)} unread emails")
+            
+            # Limit results
+            email_ids = email_ids[:max_results]
+            
+            for email_id in email_ids:
                 try:
-                    msg_id = msg_ref['id']
+                    # Fetch email data
+                    result, msg_data = self.imap.fetch(email_id, '(RFC822)')
                     
-                    # Get full message details
-                    message = self._get_message_details(msg_id)
-                    if not message:
+                    if result != 'OK':
+                        logger.warning(f"Failed to fetch email {email_id}")
                         continue
                     
+                    # Parse email
+                    raw_email = msg_data[0][1]
+                    msg = email.message_from_bytes(raw_email)
+                    
                     # Extract headers
-                    headers = {h['name']: h['value'] for h in message['payload'].get('headers', [])}
-                    subject = headers.get('Subject', '')
-                    from_email = headers.get('From', '')
-                    date_str = headers.get('Date', '')
+                    subject = self._decode_mime_header(msg.get('Subject', ''))
+                    from_email = self._decode_mime_header(msg.get('From', ''))
+                    date_str = msg.get('Date', '')
+                    message_id = msg.get('Message-ID', '')
                     
                     # Generate unique email ID
-                    email_id = self._generate_email_id(msg_id, subject)
+                    unique_id = self._generate_email_id(message_id, subject)
                     
                     # Skip if already processed
-                    if email_id in self.processed_emails:
+                    if unique_id in self.processed_emails:
                         logger.debug(f"Skipping already processed email: {subject}")
                         continue
                     
@@ -273,44 +273,20 @@ class GmailMonitor:
                         logger.debug(f"No JB pattern found in subject: {subject}")
                         continue
                     
-                    # Extract all parts from the message
-                    parts = self._extract_message_parts(message['payload'])
-                    
-                    # Find PDF attachments
-                    pdf_attachments = []
-                    body_text = ""
-                    
-                    for part in parts:
-                        mime_type = part.get('mimeType', '')
-                        filename = part.get('filename', '')
-                        
-                        # Extract body text
-                        if mime_type == 'text/plain' and not filename:
-                            data = part.get('body', {}).get('data', '')
-                            if data:
-                                body_text = base64.urlsafe_b64decode(data).decode('utf-8', errors='ignore')
-                        
-                        # Check for PDF attachments
-                        if filename and filename.lower().endswith('.pdf'):
-                            att_id = part.get('body', {}).get('attachmentId')
-                            if att_id:
-                                # Download the attachment
-                                file_data = self._download_attachment(msg_id, att_id)
-                                if file_data:
-                                    pdf_attachments.append({
-                                        'filename': filename,
-                                        'content': file_data
-                                    })
-                                    logger.info(f"Found PDF attachment: {filename}")
+                    # Extract attachments
+                    pdf_attachments = self._extract_attachments(msg)
                     
                     if not pdf_attachments:
                         logger.debug(f"No PDF attachments in email: {subject}")
                         continue
                     
+                    # Extract body text
+                    body_text = self._extract_body_text(msg)
+                    
                     # Add email to list
                     email_data = {
-                        'id': email_id,
-                        'gmail_id': msg_id,
+                        'id': unique_id,
+                        'imap_id': email_id.decode('utf-8'),
                         'subject': subject,
                         'from': from_email,
                         'date': date_str,
@@ -323,15 +299,12 @@ class GmailMonitor:
                     logger.success(f"Found email for job {job_number} with {len(pdf_attachments)} PDF(s)")
                     
                 except Exception as e:
-                    logger.error(f"Error processing message {msg_ref.get('id', 'unknown')}: {e}")
+                    logger.error(f"Error processing email {email_id}: {e}")
                     continue
             
             logger.info(f"Found {len(emails)} unprocessed emails with JB job numbers and PDFs")
             return emails
             
-        except HttpError as error:
-            logger.error(f"Gmail API error: {error}")
-            return []
         except Exception as e:
             logger.error(f"Error fetching emails: {e}")
             return []
@@ -371,26 +344,26 @@ class GmailMonitor:
         
         return saved_files
     
-    def mark_as_read(self, gmail_id: str) -> bool:
+    def mark_as_read(self, imap_id: str) -> bool:
         """
         Mark an email as read in Gmail
         
         Args:
-            gmail_id: Gmail message ID
+            imap_id: IMAP email ID
             
         Returns:
             True if successful, False otherwise
         """
         try:
-            self.service.users().messages().modify(
-                userId='me',
-                id=gmail_id,
-                body={'removeLabelIds': ['UNREAD']}
-            ).execute()
-            logger.info(f"Marked email {gmail_id} as read")
+            # Reconnect if needed
+            self._reconnect_if_needed()
+            
+            # Mark email as seen
+            self.imap.store(imap_id.encode(), '+FLAGS', '\\Seen')
+            logger.info(f"Marked email {imap_id} as read")
             return True
-        except HttpError as error:
-            logger.error(f"Error marking email as read: {error}")
+        except Exception as e:
+            logger.error(f"Error marking email as read: {e}")
             return False
     
     def cleanup_temp_files(self, files: List[Path]) -> None:
@@ -450,8 +423,8 @@ class GmailMonitor:
                     print(f"   📄 {file_path}")
             
             # Mark as read in Gmail
-            if 'gmail_id' in email_data:
-                self.mark_as_read(email_data['gmail_id'])
+            if 'imap_id' in email_data:
+                self.mark_as_read(email_data['imap_id'])
             
             return True
         
@@ -493,13 +466,27 @@ class GmailMonitor:
                 logger.error(f"Error in monitoring loop: {e}")
                 logger.info(f"Retrying in {interval} seconds...")
                 time.sleep(interval)
+    
+    def close(self):
+        """Close IMAP connection"""
+        try:
+            if self.imap:
+                self.imap.logout()
+                logger.info("IMAP connection closed")
+        except:
+            pass
+    
+    def __del__(self):
+        """Cleanup on deletion"""
+        self.close()
 
 
 # Example usage and testing
 if __name__ == "__main__":
     import sys
+    from getpass import getpass
     
-    print("\n🚀 Gmail Monitor with JB Pattern Detection")
+    print("\n🚀 Gmail Monitor with JB Pattern Detection (App Password)")
     print("="*60)
     print("This monitor will:")
     print("1. Watch for emails with subjects starting with 'JB' + numbers")
@@ -507,25 +494,43 @@ if __name__ == "__main__":
     print("3. Download any PDF attachments automatically")
     print("="*60)
     
-    # Check for credentials file
-    credentials_file = 'credentials.json'
-    if not os.path.exists(credentials_file):
-        print("\n⚠️  WARNING: credentials.json not found!")
-        print("\nTo use Gmail OAuth2 authentication:")
-        print("1. Go to https://console.cloud.google.com/")
-        print("2. Create a new project or select existing one")
-        print("3. Enable Gmail API")
-        print("4. Create OAuth 2.0 credentials")
-        print("5. Download the credentials as 'credentials.json'")
-        print("6. Place it in the current directory")
-        print("\nPress Enter to exit...")
-        input()
-        sys.exit(1)
+    # Check for environment variables or ask for credentials
+    email_address = settings.gmail_address
+    app_password = settings.gmail_app_password
+    
+    if not email_address or not app_password:
+        print("\n📧 Gmail App Password Setup")
+        print("-" * 40)
+        print("To use Gmail App Passwords:")
+        print("1. Enable 2-Factor Authentication on your Google Account")
+        print("2. Go to https://myaccount.google.com/apppasswords")
+        print("3. Generate a new app password for 'Mail'")
+        print("4. Copy the 16-character password (without spaces)")
+        print("-" * 40)
+        
+        email_address = input("\nEnter your Gmail address: ").strip()
+        if not email_address:
+            print("❌ Email address is required")
+            sys.exit(1)
+        
+        app_password = getpass("Enter your Gmail App Password (16 characters): ").strip()
+        if not app_password:
+            print("❌ App password is required")
+            sys.exit(1)
+        
+        # Option to save to .env file
+        save_env = input("\nSave credentials to .env file? (y/n): ").strip().lower()
+        if save_env == 'y':
+            with open('.env', 'a') as f:
+                f.write(f"\n# Gmail App Password Configuration\n")
+                f.write(f"GMAIL_ADDRESS={email_address}\n")
+                f.write(f"GMAIL_APP_PASSWORD={app_password}\n")
+            print("✅ Credentials saved to .env file")
     
     try:
         # Initialize Gmail monitor
         print("\n📧 Initializing Gmail monitor...")
-        monitor = GmailMonitor(credentials_file=credentials_file)
+        monitor = GmailMonitor(email_address=email_address, app_password=app_password)
         
         # Test mode or continuous monitoring
         print("\n📋 Options:")
@@ -543,24 +548,24 @@ if __name__ == "__main__":
             if not emails:
                 print("\n❌ No emails found with JB pattern in subject")
             else:
-                for email in emails:
+                for email_data in emails:
                     print(f"\n📧 Email found:")
-                    print(f"  Subject: {email['subject']}")
-                    print(f"  Job Number: {email['job_number']}")
-                    print(f"  From: {email['from']}")
-                    print(f"  Date: {email['date']}")
-                    print(f"  Attachments: {len(email['attachments'])} PDF(s)")
+                    print(f"  Subject: {email_data['subject']}")
+                    print(f"  Job Number: {email_data['job_number']}")
+                    print(f"  From: {email_data['from']}")
+                    print(f"  Date: {email_data['date']}")
+                    print(f"  Attachments: {len(email_data['attachments'])} PDF(s)")
                     
                     # Ask if user wants to download
                     download = input("\n  Download attachments? (y/n): ").strip().lower()
                     if download == 'y':
-                        pdf_files = monitor.save_attachments(email)
+                        pdf_files = monitor.save_attachments(email_data)
                         print(f"  ✅ Saved {len(pdf_files)} files")
                         
                         # Mark as processed
-                        monitor.mark_email_processed(email['id'])
-                        if 'gmail_id' in email:
-                            monitor.mark_as_read(email['gmail_id'])
+                        monitor.mark_email_processed(email_data['id'])
+                        if 'imap_id' in email_data:
+                            monitor.mark_as_read(email_data['imap_id'])
         
         elif choice == '2':
             # Continuous monitoring mode
@@ -576,10 +581,18 @@ if __name__ == "__main__":
         
         else:
             print("\n👋 Exiting...")
+        
+        # Close connection
+        monitor.close()
             
-    except FileNotFoundError as e:
-        logger.error(f"Credentials file error: {e}")
-        print("\n❌ Please ensure credentials.json exists in the current directory")
+    except ValueError as e:
+        logger.error(f"Configuration error: {e}")
+        print(f"\n❌ {e}")
+    except imaplib.IMAP4.error as e:
+        logger.error(f"IMAP error: {e}")
+        print(f"\n❌ Gmail authentication failed: {e}")
+        print("\nMake sure you're using an App Password, not your regular Gmail password")
+        print("Visit: https://myaccount.google.com/apppasswords")
     except KeyboardInterrupt:
         print("\n\n👋 Monitoring stopped by user")
     except Exception as e:

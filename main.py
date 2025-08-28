@@ -80,7 +80,7 @@ class InvoiceProcessingAssistant:
         """
         try:
             logger.info("Initializing Gmail monitor...")
-            self.email_monitor = GmailMonitor(credentials_file=credentials_file)
+            self.email_monitor = GmailMonitor()
             logger.success("Gmail monitor initialized successfully")
             return True
         except Exception as e:
