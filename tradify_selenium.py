@@ -248,6 +248,8 @@ class TradifyAutomation:
         
         logger.info(f"Navigating to jobs page")
         self.driver.get(url)
+        # Execute JavaScript to zoom to 50%
+        self.driver.execute_script("document.body.style.zoom='50%'")
         
         # Check if login is required
         if self.check_and_handle_login():
